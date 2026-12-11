@@ -233,6 +233,7 @@ def make_handler(token: str, sandbox: bool = False):
                         tag=str(body.get("tag") or ""),
                         pinned=bool(body.get("pinned", False)),
                         source=str(body.get("source") or "ui"),
+                        linked_conversation_id=str(body.get("linked_conversation_id") or ""),
                     )
                 except ValueError as e:
                     self._send_json({"ok": False, "error": str(e)}, 400)

@@ -198,7 +198,14 @@
 
   function onKeyDown(e) {
     if (e.key === 'Escape' && ui && ui.isOpen()) {
-      ui.close();
+      if (typeof ui.handleEscape === 'function') {
+        if (ui.handleEscape()) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } else {
+        ui.close();
+      }
     }
   }
   function onOutsidePointerDown(e) {
@@ -226,8 +233,13 @@
   window.__dailySessionHub = {
     codeHash: CODE_HASH,
     _resolve: resolveRpc,
-    onCounts: (c) => {
+    onCounts: (c, eventType = '') => {
       counts = c || counts;
+      if (eventType && eventType !== 'hello' && ui && (ui.isOpen() || (typeof ui.isPinned === 'function' && ui.isPinned()))) {
+        if (typeof ui.onExternalEvent === 'function') {
+          ui.onExternalEvent(eventType, counts);
+        }
+      }
     },
     open: () => { ensureUI(); ui && ui.open(); },
     stop: () => {

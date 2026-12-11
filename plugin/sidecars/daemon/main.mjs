@@ -295,10 +295,10 @@ async function handleRpc(action, payload = {}) {
   }
 }
 
-async function broadcastCounts(counts) {
+async function broadcastCounts(counts, eventType = '') {
   if (!counts) return;
   lastCounts = counts;
-  const expr = `if (window.__dailySessionHub && typeof window.__dailySessionHub.onCounts === 'function') window.__dailySessionHub.onCounts(${JSON.stringify(counts)});`;
+  const expr = `if (window.__dailySessionHub && typeof window.__dailySessionHub.onCounts === 'function') window.__dailySessionHub.onCounts(${JSON.stringify(counts)}, ${JSON.stringify(String(eventType || ''))});`;
   for (const entry of sessions.values()) {
     try { await entry.session.evaluate(expr); } catch {}
   }
@@ -412,7 +412,7 @@ async function sseLoop() {
             if (line.startsWith('data:')) {
               try {
                 const payload = JSON.parse(line.slice(5).trim());
-                if (payload?.counts) await broadcastCounts(payload.counts);
+                if (payload?.counts) await broadcastCounts(payload.counts, payload.type || '');
               } catch {}
             }
           }

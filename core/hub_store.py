@@ -25,7 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         ),
         "focus_dir": "00_专注区",
         "plugin_label": "任务管理",
-        "session_tab_label": "任务管理",
+        "session_tab_label": "对话任务",
     },
     "server": {
         "port": 18766,
@@ -204,6 +204,7 @@ def add_note(
     tag: str = "",
     pinned: bool = False,
     source: str = "ui",
+    linked_conversation_id: str = "",
 ) -> dict[str, Any]:
     init_db()
     text = (content or "").strip()
@@ -211,13 +212,14 @@ def add_note(
         raise ValueError("便签内容不能为空")
     nid = f"n_{uuid.uuid4().hex[:10]}"
     ts = now_ts()
+    linked_cid = (linked_conversation_id or "").strip()
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO notes (id, content, tag, pinned, status, linked_conversation_id, source, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'active', '', ?, ?, ?)
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
             """,
-            (nid, text, (tag or "").strip()[:24], 1 if pinned else 0, source, ts, ts),
+            (nid, text, (tag or "").strip()[:24], 1 if pinned else 0, linked_cid, source, ts, ts),
         )
         row = conn.execute("SELECT * FROM notes WHERE id = ?", (nid,)).fetchone()
     return _row_to_dict(row)
@@ -498,25 +500,50 @@ def _extract_user_turns(conversation_id: str) -> list[dict[str, str]]:
     return turns
 
 
+_TRANSCRIPT_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_TRANSCRIPT_CACHE_MAX = 512
+
+
 def inspect_transcript(conversation_id: str) -> dict[str, str]:
-    """Extract origin user prompt and latest user turn from local Antigravity transcript."""
+    """Extract origin user prompt and latest user turn from local Antigravity transcript (mtime+size cached)."""
+    brain_root = Path.home() / ".gemini/antigravity/brain"
+    tpath = brain_root / conversation_id / ".system_generated/logs/transcript.jsonl"
+    try:
+        st = tpath.stat()
+    except OSError:
+        _TRANSCRIPT_CACHE.pop(conversation_id, None)
+        return {}
+
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _TRANSCRIPT_CACHE.get(conversation_id)
+    if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+        return dict(cached[2])
+
     turns = _extract_user_turns(conversation_id)
     if not turns:
-        return {}
-    origin = _clean_snippet(turns[0]["text"], 46)
-    latest = _clean_snippet(turns[-1]["text"], 46)
-    combined = f"{turns[0]['text']} {turns[-1]['text']}"
-    proj = _guess_project(combined)
-    suggested = _clean_snippet(turns[-1]["text"], 16).rstrip("…")
-    if proj and proj not in suggested and len(suggested) <= 12:
-        suggested = f"{proj}：{suggested}"
-    return {
-        "origin_topic": origin,
-        "current_direction": latest,
-        "project_label": proj,
-        "suggested_title": suggested[:18],
-        "turn_count": str(len(turns)),
-    }
+        result: dict[str, str] = {}
+    else:
+        origin = _clean_snippet(turns[0]["text"], 46)
+        latest = _clean_snippet(turns[-1]["text"], 46)
+        combined = f"{turns[0]['text']} {turns[-1]['text']}"
+        proj = _guess_project(combined)
+        suggested = _clean_snippet(turns[-1]["text"], 16).rstrip("…")
+        if proj and proj not in suggested and len(suggested) <= 12:
+            suggested = f"{proj}：{suggested}"
+        result = {
+            "origin_topic": origin,
+            "current_direction": latest,
+            "project_label": proj,
+            "suggested_title": suggested[:18],
+            "turn_count": str(len(turns)),
+        }
+
+    if len(_TRANSCRIPT_CACHE) >= _TRANSCRIPT_CACHE_MAX:
+        # Evict oldest inserted entries to keep memory bounded
+        for old_key in list(_TRANSCRIPT_CACHE.keys())[: _TRANSCRIPT_CACHE_MAX // 2]:
+            _TRANSCRIPT_CACHE.pop(old_key, None)
+    _TRANSCRIPT_CACHE[conversation_id] = (sig[0], sig[1], result)
+    return dict(result)
 
 
 def build_session_detail(conv: dict[str, Any]) -> dict[str, Any]:

@@ -45,6 +45,8 @@
         return api('GET', `/api/insights?period=${encodeURIComponent(payload.period || '7d')}&force=${payload.force ? '1' : '0'}`);
       case 'insight_to_issue':
         return api('POST', '/api/insights/to-issue', payload);
+      case 'inbox_todo_done':
+        return api('POST', '/api/inbox-todos/done', payload);
       case 'sessions_list':
         return api('POST', '/api/sessions/enrich', { conversations: window.__SANDBOX_SESSIONS__ || [] });
       case 'session_detail': {
@@ -54,6 +56,10 @@
       }
       case 'session_rename':
       case 'session_pin':
+      case 'session_archive':
+      case 'session_auto_rename':
+      case 'sessions_handoff_create':
+      case 'consolidate_routines':
       case 'start_conversation':
         return { ok: false, error: '该操作需要在 Antigravity 客户端左侧栏「任务管理」中使用' };
       default:

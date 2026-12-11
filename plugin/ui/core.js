@@ -7,6 +7,7 @@
   const PIN_KEY = 'dsh-pin-widget-v1';
   const SKIN_PREF_KEY = 'dsh-skin-pref-v1';
   const TAG_COLORS_KEY = 'dsh-tag-colors-v1';
+  const DRAFT_KEY = 'dsh-note-drafts-v1';
   const IGNORED_HANDOFFS_KEY = 'dsh-ignored-handoffs-v1';
   const IGNORED_YESTERDAY_KEY = 'dsh-ignored-yesterday-v1';
 
@@ -45,7 +46,7 @@
 
   function isTodayIso(iso) {
     if (!iso) return false;
-    const ms = Date.parse(String(iso));
+    const ms = typeof iso === 'number' ? (iso > 1e12 ? iso : iso * 1000) : Date.parse(String(iso));
     if (!ms || Number.isNaN(ms)) return false;
     const SHIFT = 6 * 3600 * 1000; // 凌晨 06:00 作为自然日分界线
     const d = new Date(ms - SHIFT);
@@ -84,10 +85,11 @@
     const savedGeom = loadJson(GEOM_KEY, { x: null, y: null, w: 940, h: 620, rightW: 360, rightCollapsed: false });
     const savedPin = loadJson(PIN_KEY, { pinned: false, collapsed: false, x: null, y: 64 });
     const savedTagColors = loadJson(TAG_COLORS_KEY, {});
+    const savedDrafts = loadJson(DRAFT_KEY, { noteContent: '', noteTag: '', pinContent: '' });
     const savedIgnoredHandoffs = loadJson(IGNORED_HANDOFFS_KEY, {});
     const savedIgnoredYesterday = loadJson(IGNORED_YESTERDAY_KEY, {});
     const handoffKey = (h) => `${h?.source || ''}::${h?.title || ''}`;
-    const VALID_SKINS = new Set(['her', 'sky', 'night']);
+    const VALID_SKINS = new Set(['auto', 'her', 'sky', 'night']);
     const savedSkinPref = loadJson(SKIN_PREF_KEY, { preset: 'her' });
     if (!VALID_SKINS.has(savedSkinPref.preset)) savedSkinPref.preset = 'her';
 
@@ -109,6 +111,15 @@
       renameDraft: '',
       autoRenamingId: '',
       openCardMenuId: '',
+      openCardMenuUp: false,
+      confirmingDeleteNoteId: '',
+      confirmingAction: '',
+      summarizingId: '',
+      digestSubmitting: false,
+      digestFallbackPrompt: false,
+      lastDigestedIds: [],
+      archivingDigested: false,
+      launchingKey: '',
       selectMode: false,
       selectedIds: [],
       suppressClickUntil: 0,
@@ -128,7 +139,9 @@
       pushedIdeas: {},
       noteFilter: 'active',
       noteQuery: '',
-      noteDraftTag: '',
+      noteDraftContent: String(savedDrafts.noteContent || ''),
+      noteDraftTag: String(savedDrafts.noteTag || ''),
+      pinDraftContent: String(savedDrafts.pinContent || ''),
       tagDropOpen: false,
       tagColors: savedTagColors,
       editingNoteId: '',
@@ -141,6 +154,14 @@
       skinPref: savedSkinPref,
       skin: { look: 'mochi', pal: 'lavender', theme: 'light', accent: '' },
     };
+
+    function saveDrafts() {
+      saveJson(DRAFT_KEY, {
+        noteContent: state.noteDraftContent || '',
+        noteTag: state.noteDraftTag || '',
+        pinContent: state.pinDraftContent || '',
+      });
+    }
 
     const root = document.createElement('div');
     root.className = `dsh-root${standalone ? ' standalone' : ''}`;
@@ -170,7 +191,7 @@
         saveJson(TAG_COLORS_KEY, state.tagColors);
       }
       const c = TAG_PALETTE[idx];
-      const dark = state.skinPref?.preset === 'night';
+      const dark = resolvedSkinPreset() === 'night';
       return `background:${dark ? c.dbg : c.bg};color:${dark ? c.dfg : c.fg};`;
     }
 
@@ -182,8 +203,17 @@
       return Array.from(set).filter(Boolean).slice(0, 24);
     }
 
+    function resolvedSkinPreset() {
+      const pref = VALID_SKINS.has(state.skinPref?.preset) ? state.skinPref.preset : 'her';
+      if (pref !== 'auto') return pref;
+      const s = state.skin || {};
+      if (s.theme === 'dark') return 'night';
+      if (s.look === 'harness' || s.pal === 'sky' || s.pal === 'cloud') return 'sky';
+      return 'her';
+    }
+
     function applySkin() {
-      const preset = VALID_SKINS.has(state.skinPref?.preset) ? state.skinPref.preset : 'her';
+      const preset = resolvedSkinPreset();
       root.setAttribute('data-skin', preset);
       root.setAttribute('data-theme', preset === 'night' ? 'dark' : 'light');
       root.style.removeProperty('--acc');
@@ -192,7 +222,8 @@
     function computeDefaultDockGeom() {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
-      const w = clamp(Number(state.geom.w) || 900, 680, vw - 24);
+      const minW = Math.min(720, Math.max(360, vw - 24));
+      const w = clamp(Number(state.geom.w) || 900, minW, vw - 24);
       const h = clamp(Number(state.geom.h) || 610, 460, vh - 24);
       let x = 248;
       let y = 56;
@@ -212,7 +243,8 @@
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
       const def = computeDefaultDockGeom();
-      const w = clamp(Number(state.geom.w) || def.w, 680, vw - 24);
+      const minW = Math.min(720, Math.max(360, vw - 24));
+      const w = clamp(Number(state.geom.w) || def.w, minW, vw - 24);
       const h = clamp(Number(state.geom.h) || def.h, 460, vh - 24);
       const x = state.geom.x == null ? def.x : clamp(Number(state.geom.x), 12, Math.max(12, vw - w - 12));
       const y = state.geom.y == null ? def.y : clamp(Number(state.geom.y), 12, Math.max(12, vh - h - 12));
@@ -226,6 +258,39 @@
       const x = state.pinWidget.x == null ? Math.max(16, vw - w - 20) : clamp(Number(state.pinWidget.x), 12, Math.max(12, vw - w - 12));
       const y = clamp(Number(state.pinWidget.y ?? 64), 12, Math.max(12, vh - 80));
       return { x, y };
+    }
+
+    async function refreshNotes() {
+      const nRes = await rpc('notes_list', { status: 'all' }).catch(() => ({ ok: false }));
+      if (nRes && nRes.ok && Array.isArray(nRes.notes)) state.notes = nRes.notes;
+      if (nRes && nRes.counts) {
+        state.counts = nRes.counts;
+        if (onCountsChange) onCountsChange(state.counts);
+      }
+      render();
+    }
+
+    async function refreshCarryovers() {
+      const [cRes, bRes] = await Promise.all([
+        rpc('carryovers_list', { include_done: true }).catch(() => ({ ok: false })),
+        rpc('today_brief', {}).catch(() => ({ ok: false })),
+      ]);
+      if (cRes && cRes.ok && Array.isArray(cRes.carryovers)) state.carryovers = cRes.carryovers;
+      if (bRes && bRes.ok) {
+        state.todayBrief = bRes;
+        if (Array.isArray(bRes.carryovers)) state.carryovers = bRes.carryovers;
+      }
+      if (cRes && cRes.counts) {
+        state.counts = cRes.counts;
+        if (onCountsChange) onCountsChange(state.counts);
+      }
+      render();
+    }
+
+    async function refreshSessions() {
+      const sRes = await rpc('sessions_list', { pageSize: 80 }).catch(() => ({ ok: false }));
+      if (sRes && sRes.ok && Array.isArray(sRes.sessions)) state.sessions = sRes.sessions;
+      render();
     }
 
     async function refreshAll() {
@@ -250,6 +315,33 @@
       }
       state.loading = false;
       render();
+    }
+
+    let sseDebounceTimer = null;
+    const pendingSseTopics = new Set();
+    function onExternalEvent(eventType, incomingCounts) {
+      if (incomingCounts) {
+        state.counts = Object.assign({}, state.counts, incomingCounts);
+        if (onCountsChange) onCountsChange(state.counts);
+      }
+      if (eventType === 'notes_changed') pendingSseTopics.add('notes');
+      else if (eventType === 'carryovers_changed') pendingSseTopics.add('carryovers');
+      else if (eventType === 'sessions_changed') pendingSseTopics.add('sessions');
+      else {
+        pendingSseTopics.add('notes');
+        pendingSseTopics.add('carryovers');
+      }
+      clearTimeout(sseDebounceTimer);
+      sseDebounceTimer = setTimeout(async () => {
+        const topics = Array.from(pendingSseTopics);
+        pendingSseTopics.clear();
+        if (!state.open && !state.pinWidget.pinned) return;
+        const tasks = [];
+        if (topics.includes('notes')) tasks.push(refreshNotes());
+        if (topics.includes('carryovers') && state.open) tasks.push(refreshCarryovers());
+        if (topics.includes('sessions') && state.open) tasks.push(refreshSessions());
+        await Promise.all(tasks);
+      }, 300);
     }
 
     async function loadInsights(period = state.insightPeriod, force = false) {
@@ -303,18 +395,29 @@
       });
     }
 
-    async function launchNewSession({ title, prompt, noteId = '', carryoverId = '' }) {
+    async function launchNewSession({ title, prompt, noteId = '', carryoverId = '', lockKey = '' }) {
+      const key = lockKey || (noteId ? `note:${noteId}` : (carryoverId ? `carry:${carryoverId}` : 'launch'));
+      if (state.launchingKey) return;
+      state.launchingKey = key;
+      render();
       showToast('正在创建新会话…');
-      const res = await rpc('start_conversation', { title, prompt, note_id: noteId, carryover_id: carryoverId });
-      if (!res || !res.ok || !res.conversation_id) {
-        showToast(res?.error || '创建新会话失败');
-        return;
+      try {
+        const res = await rpc('start_conversation', { title, prompt, note_id: noteId, carryover_id: carryoverId });
+        if (!res || !res.ok || !res.conversation_id) {
+          showToast(res?.error || '创建新会话失败');
+          return;
+        }
+        showToast('已创建新会话，正在跳转');
+        if (noteId) await rpc('note_update', { id: noteId, linked_conversation_id: res.conversation_id });
+        if (carryoverId) await rpc('carryover_update', { id: carryoverId, linked_conversation_id: res.conversation_id });
+        if (typeof onNavigate === 'function') onNavigate(res.conversation_id);
+        else if (noteId) await refreshNotes();
+        else if (carryoverId) await refreshCarryovers();
+        else await refreshSessions();
+      } finally {
+        state.launchingKey = '';
+        render();
       }
-      showToast('已创建新会话，正在跳转');
-      if (noteId) await rpc('note_update', { id: noteId, linked_conversation_id: res.conversation_id });
-      if (carryoverId) await rpc('carryover_update', { id: carryoverId, linked_conversation_id: res.conversation_id });
-      if (typeof onNavigate === 'function') onNavigate(res.conversation_id);
-      else await refreshAll();
     }
 
     function renderDetailColumn() {
@@ -383,7 +486,7 @@
         <div class="dsh-nav-bar">
           <div class="dsh-tabs">
             <button type="button" class="dsh-tab${state.leftView === 'brief' ? ' active' : ''}" data-left-view="brief">今日启动${routineCount ? ` (${routineCount})` : ''}</button>
-            <button type="button" class="dsh-tab${state.leftView === 'sessions' ? ' active' : ''}" data-left-view="sessions">任务管理</button>
+            <button type="button" class="dsh-tab${state.leftView === 'sessions' ? ' active' : ''}" data-left-view="sessions">对话任务</button>
             <button type="button" class="dsh-tab${state.leftView === 'insights' ? ' active' : ''}" data-left-view="insights">周期洞察</button>
           </div>
           ${state.leftView === 'sessions' ? `
@@ -468,12 +571,12 @@
                 </div>
                 <div class="dsh-action-group" style="flex:none;">
                   ${f.type === 'handoff' ? `
-                    <button type="button" class="dsh-btn xs primary" data-action="handoff-start" data-idx="${f.idx}">继续</button>
+                    <button type="button" class="dsh-btn xs primary" data-action="handoff-start" data-idx="${f.idx}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `handoff:${f.idx}` ? '创建中…' : '继续'}</button>
                     <button type="button" class="dsh-btn xs ghost" data-action="handoff-ignore" data-idx="${f.idx}">忽略</button>
                   ` : f.type === 'inbox' ? `
-                    <button type="button" class="dsh-btn xs primary" data-action="inbox-todo-start" data-id="${esc(f.id)}">开始</button>
+                    <button type="button" class="dsh-btn xs primary" data-action="inbox-todo-start" data-id="${esc(f.id)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `inbox:${f.id}` ? '创建中…' : '开始'}</button>
                   ` : `
-                    <button type="button" class="dsh-btn xs primary" data-action="carry-start" data-id="${esc(f.id)}">开始</button>
+                    <button type="button" class="dsh-btn xs primary" data-action="carry-start" data-id="${esc(f.id)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `carry:${f.id}` ? '创建中…' : '开始'}</button>
                   `}
                 </div>
               </div>
@@ -489,28 +592,32 @@
                 ${totalOpen > 0 ? `<span class="dsh-pill-count">${totalOpen}</span>` : ''}
               </div>
               <div class="dsh-action-group">
-                ${openCarries.length > 0 ? `<button type="button" class="dsh-btn xs ghost" data-action="carry-toggle-all">全部完成</button>` : ''}
+                ${openCarries.length > 0 ? (
+                  state.confirmingAction === 'carry-toggle-all'
+                    ? `<button type="button" class="dsh-btn xs danger" data-action="carry-toggle-all-confirm">确认全部完成 (${openCarries.length})</button><button type="button" class="dsh-btn xs ghost" data-action="confirm-cancel">取消</button>`
+                    : `<button type="button" class="dsh-btn xs ghost" data-action="carry-toggle-all">全部完成</button>`
+                ) : ''}
                 <button type="button" class="dsh-btn xs ghost" data-action="sync-carry">刷新同步</button>
               </div>
             </div>
             ${openInbox.map((t) => `
               <div class="dsh-todo-row">
-                <input type="checkbox" data-action="inbox-todo-toggle" data-id="${esc(t.uid)}" />
+                <button type="button" class="dsh-todo-chk" role="checkbox" aria-checked="false" data-action="inbox-todo-toggle" data-id="${esc(t.uid)}" title="标记完成"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></button>
                 <div class="dsh-carry-text">
                   <div><span class="dsh-tag" style="margin-right:5px;">收件箱</span>${esc(t.title)}</div>
                   <div class="dsh-carry-meta">${esc(t.context)}</div>
                 </div>
-                <button type="button" class="dsh-btn xs soft" data-action="inbox-todo-start" data-id="${esc(t.uid)}">开始</button>
+                <button type="button" class="dsh-btn xs soft" data-action="inbox-todo-start" data-id="${esc(t.uid)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `inbox:${t.uid}` ? '创建中…' : '开始'}</button>
               </div>
             `).join('')}
             ${openCarries.slice(0, 8).map((c) => `
               <div class="dsh-todo-row">
-                <input type="checkbox" data-action="carry-toggle" data-id="${esc(c.id)}" />
+                <button type="button" class="dsh-todo-chk" role="checkbox" aria-checked="false" data-action="carry-toggle" data-id="${esc(c.id)}" title="标记完成"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></button>
                 <div class="dsh-carry-text">
                   <div>${esc(c.title)}</div>
                   ${c.context ? `<div class="dsh-carry-meta">${esc(c.context)}</div>` : ''}
                 </div>
-                <button type="button" class="dsh-btn xs soft" data-action="carry-start" data-id="${esc(c.id)}">开始</button>
+                <button type="button" class="dsh-btn xs soft" data-action="carry-start" data-id="${esc(c.id)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `carry:${c.id}` ? '创建中…' : '开始'}</button>
               </div>
             `).join('')}
             ${totalOpen === 0 ? '<div class="dsh-carry-meta">当前没有未完成待办。</div>' : ''}
@@ -526,7 +633,7 @@
               ${state.showDoneTodos ? `
                 ${doneInbox.map((t) => `
                   <div class="dsh-todo-row done">
-                    <input type="checkbox" checked data-action="inbox-todo-toggle" data-id="${esc(t.uid)}" />
+                    <button type="button" class="dsh-todo-chk on" role="checkbox" aria-checked="true" data-action="inbox-todo-toggle" data-id="${esc(t.uid)}" title="取消完成"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></button>
                     <div class="dsh-carry-text">
                       <div><span class="dsh-tag neutral" style="margin-right:5px;">收件箱</span>${esc(t.title)}</div>
                       <div class="dsh-carry-meta">${esc(t.context)}</div>
@@ -535,7 +642,7 @@
                 `).join('')}
                 ${doneCarries.slice(0, 6).map((c) => `
                   <div class="dsh-todo-row done">
-                    <input type="checkbox" checked data-action="carry-toggle" data-id="${esc(c.id)}" />
+                    <button type="button" class="dsh-todo-chk on" role="checkbox" aria-checked="true" data-action="carry-toggle" data-id="${esc(c.id)}" title="取消完成"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></button>
                     <div class="dsh-carry-text">
                       <div>${esc(c.title)}</div>
                     </div>
@@ -572,7 +679,11 @@
           ${routines.length > 0 ? `
             <div class="dsh-strip">
               <span>左侧栏有 ${routines.length} 条系统早晚盘对话可归档清理</span>
-              <button type="button" class="dsh-btn xs ghost" data-action="consolidate-routines">一键清理</button>
+              <div class="dsh-action-group" style="flex:none;">
+                ${state.confirmingAction === 'consolidate-routines'
+                  ? `<button type="button" class="dsh-btn xs danger" data-action="consolidate-routines-confirm">确认归档 (${routines.length})</button><button type="button" class="dsh-btn xs ghost" data-action="confirm-cancel">取消</button>`
+                  : `<button type="button" class="dsh-btn xs ghost" data-action="consolidate-routines">一键清理</button>`}
+              </div>
             </div>
           ` : ''}
 
@@ -619,7 +730,7 @@
           </div>
           <button type="button" class="dsh-btn xs soft" data-action="insights-refresh" ${state.insightsLoading ? 'disabled' : ''}>${state.insightsLoading ? '分析中…' : '重新分析'}</button>
         </div>
-        <div class="dsh-scroll">
+        <div class="dsh-scroll" data-scroll-key="insights">
           ${state.insightsLoading && !ins ? '<div class="dsh-empty">正在扫描本机历史会话并提炼洞察…</div>' : (!ins ? '<div class="dsh-empty">点击上方周期标签即可生成会话洞察与系统迭代建议。</div>' : `
             <div class="dsh-kpi-grid">
               <div class="dsh-kpi"><span class="dsh-kpi-val acc">${st.work_sessions ?? 0}</span><span class="dsh-kpi-lbl">业务会话</span></div>
@@ -708,8 +819,63 @@
       `;
     }
 
-    function renderLeftListColumn() {
+    function renderSessionCardsHtml() {
       const sessions = filteredSessions();
+      if (sessions.length === 0) {
+        return `<div class="dsh-empty">当前筛选下没有未置顶任务。<br/>可切到「全部」或从右侧思维行囊一键生成新任务。</div>`;
+      }
+      return sessions.map((s) => {
+        const origin = s.origin_topic || s.summary || '暂无初始记录';
+        const nowDir = s.current_direction || s.summary || origin;
+        const checked = state.selectedIds.includes(s.id);
+        const menuOpen = state.openCardMenuId === s.id;
+        const hasSubmeta = Boolean(s.is_routine || s.project_label);
+        return `
+          <article class="dsh-card clickable${checked ? ' selected' : ''}${menuOpen ? ' menu-open' : ''}" data-session-card="${esc(s.id)}" data-action="${state.selectMode ? 'session-toggle-select' : 'open-detail'}" data-id="${esc(s.id)}">
+            <div class="dsh-session-top">
+              <div class="dsh-session-title-row">
+                ${state.selectMode ? `<span class="dsh-circle-chk${checked ? ' on' : ''}" aria-hidden="true"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></span>` : ''}
+                <span class="dsh-dot${s.run_state === 'RUN_STATE_RUNNING' ? ' running' : ''}"></span>
+                <span class="dsh-session-title" title="${esc(s.title)}">${esc(s.title)}</span>
+              </div>
+              <div class="dsh-action-group" style="flex:none;">
+                ${state.selectMode ? '' : `<button type="button" class="dsh-btn xs soft dsh-card-jump" data-action="open-conv" data-id="${esc(s.id)}" title="直接跳转到该对话">直达</button>`}
+                <span class="dsh-time">${esc(relTime(s.update_time || s.create_time))}</span>
+                ${state.selectMode ? '' : `
+                  <div class="dsh-menu-wrap">
+                    <button type="button" class="dsh-btn xs ghost" data-action="card-menu-toggle" data-id="${esc(s.id)}" title="更多任务操作">⋯</button>
+                    ${menuOpen ? `
+                      <div class="dsh-card-menu${state.openCardMenuUp ? ' up' : ''}">
+                        <button type="button" class="dsh-menu-opt" data-action="open-conv" data-id="${esc(s.id)}"><span>跳转对话</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="card-start-select" data-id="${esc(s.id)}"><span>多选此任务</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="card-summarize" data-id="${esc(s.id)}" ${state.summarizingId ? 'disabled' : ''}><span>${state.summarizingId === s.id ? '总结中…' : '总结此任务'}</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="card-to-note" data-id="${esc(s.id)}"><span>存进思维行囊</span></button>
+                        <div class="dsh-card-menu-sep"></div>
+                        <button type="button" class="dsh-menu-opt" data-action="session-auto-rename" data-id="${esc(s.id)}" ${state.autoRenamingId ? 'disabled' : ''}><span>${state.autoRenamingId === s.id ? '自动命名中…' : 'AI 中文命名'}</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="session-pin" data-id="${esc(s.id)}"><span>${s.pinned ? '取消置顶' : '置顶任务'}</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="session-archive" data-id="${esc(s.id)}"><span>归档任务</span></button>
+                      </div>
+                    ` : ''}
+                  </div>
+                `}
+              </div>
+            </div>
+            ${hasSubmeta ? `
+              <div class="dsh-session-submeta">
+                ${s.is_routine ? '<span class="dsh-tag neutral">早晚盘</span>' : ''}
+                ${s.project_label ? `<span class="dsh-tag">${esc(s.project_label)}</span>` : ''}
+              </div>
+            ` : ''}
+            <div class="dsh-two-lines">
+              <div class="dsh-line-row"><span class="dsh-line-k">起点</span><span class="dsh-line-v">${esc(origin)}</span></div>
+              <div class="dsh-line-row"><span class="dsh-line-k now">走向</span><span class="dsh-line-v">${esc(nowDir)}</span></div>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderLeftListColumn() {
       const selCount = state.selectedIds.length;
       return `
         ${renderLeftNavBar()}
@@ -734,51 +900,7 @@
         ` : ''}
 
         <div class="dsh-scroll" data-scroll-key="left">
-          ${sessions.length === 0 ? `
-            <div class="dsh-empty">当前筛选下没有未置顶任务。<br/>可切到「全部」或从右侧思维行囊一键生成新任务。</div>
-          ` : sessions.map((s) => {
-            const origin = s.origin_topic || s.summary || '暂无初始记录';
-            const nowDir = s.current_direction || s.summary || origin;
-            const checked = state.selectedIds.includes(s.id);
-            const menuOpen = state.openCardMenuId === s.id;
-            return `
-              <article class="dsh-card clickable${checked ? ' selected' : ''}${menuOpen ? ' menu-open' : ''}" data-session-card="${esc(s.id)}" data-action="${state.selectMode ? 'session-toggle-select' : 'open-detail'}" data-id="${esc(s.id)}">
-                <div class="dsh-session-top">
-                  <div class="dsh-session-title-row">
-                    ${state.selectMode ? `<span class="dsh-circle-chk${checked ? ' on' : ''}" aria-hidden="true"><svg viewBox="0 0 12 12"><polyline points="2.2 6.2 4.8 8.8 9.8 3.2"/></svg></span>` : ''}
-                    <span class="dsh-dot${s.run_state === 'RUN_STATE_RUNNING' ? ' running' : ''}"></span>
-                    <span class="dsh-session-title">${esc(s.title)}</span>
-                    ${s.is_routine ? '<span class="dsh-tag neutral">早晚盘</span>' : ''}
-                    ${s.project_label ? `<span class="dsh-tag">${esc(s.project_label)}</span>` : ''}
-                  </div>
-                  <div class="dsh-action-group">
-                    <span class="dsh-time">${esc(relTime(s.update_time || s.create_time))}</span>
-                    ${state.selectMode ? '' : `
-                      <div class="dsh-menu-wrap">
-                        <button type="button" class="dsh-btn xs ghost" data-action="card-menu-toggle" data-id="${esc(s.id)}" title="更多任务操作">⋯</button>
-                        ${menuOpen ? `
-                          <div class="dsh-card-menu">
-                            <button type="button" class="dsh-menu-opt" data-action="open-conv" data-id="${esc(s.id)}"><span>跳转对话</span></button>
-                            <button type="button" class="dsh-menu-opt" data-action="card-start-select" data-id="${esc(s.id)}"><span>多选此任务</span></button>
-                            <button type="button" class="dsh-menu-opt" data-action="card-summarize" data-id="${esc(s.id)}"><span>总结此任务</span></button>
-                            <button type="button" class="dsh-menu-opt" data-action="card-to-note" data-id="${esc(s.id)}"><span>存进思维行囊</span></button>
-                            <div class="dsh-card-menu-sep"></div>
-                            <button type="button" class="dsh-menu-opt" data-action="session-auto-rename" data-id="${esc(s.id)}"><span>${state.autoRenamingId === s.id ? '自动命名中…' : 'AI 中文命名'}</span></button>
-                            <button type="button" class="dsh-menu-opt" data-action="session-pin" data-id="${esc(s.id)}"><span>${s.pinned ? '取消置顶' : '置顶任务'}</span></button>
-                            <button type="button" class="dsh-menu-opt" data-action="session-archive" data-id="${esc(s.id)}"><span>归档任务</span></button>
-                          </div>
-                        ` : ''}
-                      </div>
-                    `}
-                  </div>
-                </div>
-                <div class="dsh-two-lines">
-                  <div class="dsh-line-row"><span class="dsh-line-k">起点</span><span class="dsh-line-v">${esc(origin)}</span></div>
-                  <div class="dsh-line-row"><span class="dsh-line-k now">走向</span><span class="dsh-line-v">${esc(nowDir)}</span></div>
-                </div>
-              </article>
-            `;
-          }).join('')}
+          ${renderSessionCardsHtml()}
         </div>
       `;
     }
@@ -787,6 +909,7 @@
       if (standalone || !state.pinWidget.pinned) return '';
       const pos = resolvePinPos();
       const activeNotes = state.notes.filter((n) => n.status === 'active');
+      const overflowCount = Math.max(0, activeNotes.length - 8);
       return `
         <aside class="dsh-pin-widget${state.pinWidget.collapsed ? ' collapsed' : ''}" data-pin-widget style="left:${pos.x}px;top:${pos.y}px;">
           <div class="dsh-pin-head" data-pin-drag>
@@ -804,7 +927,7 @@
           ${state.pinWidget.collapsed ? '' : `
             <div class="dsh-pin-body">
               <div class="dsh-pin-input">
-                <textarea placeholder="随手记一条灵感…（⌘+Enter 存）" data-input="pin-note-content"></textarea>
+                <textarea placeholder="随手记一条灵感…（⌘+Enter 存）" data-input="pin-note-content">${esc(state.pinDraftContent)}</textarea>
                 <div class="dsh-composer-foot">
                   <button type="button" class="dsh-btn xs primary" data-action="pin-note-save">存入</button>
                 </div>
@@ -814,7 +937,7 @@
                   <div class="dsh-pin-card">
                     <div class="dsh-pin-card-text">${esc(n.content)}</div>
                     <div class="dsh-card-actions">
-                      <button type="button" class="dsh-btn xs soft" data-action="note-start" data-id="${esc(n.id)}">一键新会话</button>
+                      <button type="button" class="dsh-btn xs soft" data-action="note-start" data-id="${esc(n.id)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `note:${n.id}` ? '创建中…' : '一键新会话'}</button>
                       <div class="dsh-action-group">
                         <button type="button" class="dsh-btn xs ghost" data-action="note-copy" data-id="${esc(n.id)}">复制</button>
                         <button type="button" class="dsh-btn xs ghost" data-action="note-archive" data-id="${esc(n.id)}">归档</button>
@@ -822,11 +945,76 @@
                     </div>
                   </div>
                 `).join('')}
+                ${overflowCount > 0 ? `<button type="button" class="dsh-pin-more" data-action="pin-open-main">还有 ${overflowCount} 条，打开主窗口查看</button>` : ''}
               </div>
             </div>
           `}
         </aside>
       `;
+    }
+
+    function renderNoteCardsHtml() {
+      const notes = filteredNotes();
+      if (notes.length === 0) {
+        return `<div class="dsh-empty">行囊里还是空的。<br/>随手记一条，随时一键生成新会话。</div>`;
+      }
+      return notes.map((n) => {
+        const noteMenuOpen = state.openCardMenuId === `note:${n.id}`;
+        const confirmingDel = state.confirmingDeleteNoteId === n.id;
+        return `
+          <article class="dsh-card${noteMenuOpen ? ' menu-open' : ''}">
+            <div class="dsh-note-meta">
+              <div class="dsh-action-group">
+                ${n.pinned ? '<span class="dsh-tag">置顶</span>' : ''}
+                ${n.tag ? `<span class="dsh-tag" style="${getTagStyle(n.tag)}">${esc(n.tag)}</span>` : ''}
+              </div>
+              <span class="dsh-time">${esc(relTime(n.updated_at || n.created_at))}</span>
+            </div>
+            ${state.editingNoteId === n.id ? `
+              <div class="dsh-note-edit">
+                <textarea data-input="edit-note-content">${esc(state.editNoteDraft)}</textarea>
+                <div class="dsh-composer-foot">
+                  <input class="dsh-tag-input" type="text" value="${esc(state.editNoteTag)}" placeholder="标签" data-input="edit-note-tag" />
+                  <div class="dsh-action-group">
+                    <button type="button" class="dsh-btn xs ghost" data-action="note-edit-cancel">取消</button>
+                    <button type="button" class="dsh-btn xs primary" data-action="note-edit-save" data-id="${esc(n.id)}">保存</button>
+                  </div>
+                </div>
+              </div>
+            ` : `
+              <div class="dsh-note-body">${esc(n.content)}</div>
+              <div class="dsh-card-actions">
+                <div class="dsh-action-group">
+                  <button type="button" class="dsh-btn xs primary" data-action="note-start" data-id="${esc(n.id)}" ${state.launchingKey ? 'disabled' : ''}>${state.launchingKey === `note:${n.id}` ? '创建中…' : '一键新会话'}</button>
+                  ${n.linked_conversation_id ? `<button type="button" class="dsh-btn xs soft" data-action="open-conv" data-id="${esc(n.linked_conversation_id)}">去会话</button>` : ''}
+                </div>
+                <div class="dsh-action-group">
+                  <button type="button" class="dsh-btn xs ghost" data-action="note-edit-open" data-id="${esc(n.id)}">编辑</button>
+                  <div class="dsh-menu-wrap">
+                    <button type="button" class="dsh-btn xs ghost" data-action="note-menu-toggle" data-id="${esc(n.id)}" title="更多便签操作">⋯</button>
+                    ${noteMenuOpen ? `
+                      <div class="dsh-card-menu compact${state.openCardMenuUp ? ' up' : ''}">
+                        <button type="button" class="dsh-menu-opt" data-action="note-copy" data-id="${esc(n.id)}"><span>复制</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="note-pin" data-id="${esc(n.id)}"><span>${n.pinned ? '取消置顶' : '置顶'}</span></button>
+                        <button type="button" class="dsh-menu-opt" data-action="note-archive" data-id="${esc(n.id)}"><span>${n.status === 'archived' ? '恢复' : '归档'}</span></button>
+                        <div class="dsh-card-menu-sep"></div>
+                        ${confirmingDel ? `
+                          <div class="dsh-menu-confirm">
+                            <button type="button" class="dsh-btn xs danger" data-action="note-delete-confirm" data-id="${esc(n.id)}">确认删除</button>
+                            <button type="button" class="dsh-btn xs ghost" data-action="note-delete-cancel">取消</button>
+                          </div>
+                        ` : `
+                          <button type="button" class="dsh-menu-opt danger" data-action="note-delete-ask" data-id="${esc(n.id)}"><span>删除</span></button>
+                        `}
+                      </div>
+                    ` : ''}
+                  </div>
+                </div>
+              </div>
+            `}
+          </article>
+        `;
+      }).join('');
     }
 
     function render() {
@@ -836,9 +1024,9 @@
         savedScrolls[el.dataset.scrollKey] = el.scrollTop;
       });
       applySkin();
-      const notes = filteredNotes();
       const activeNotesCount = state.notes.filter((n) => n.status === 'active').length;
       const g = resolveShellGeom();
+      const digestedActiveCount = state.lastDigestedIds.filter((nid) => state.notes.some((n) => n.id === nid && n.status === 'active')).length;
 
       root.innerHTML = `
         <div class="dsh-shell" data-shell ${state.open ? '' : 'hidden'} style="left:${g.x}px;top:${g.y}px;width:${g.w}px;height:${g.h}px;" role="dialog" aria-label="任务管理">
@@ -846,16 +1034,16 @@
             <div class="dsh-brand">
               <span class="dsh-brand-dot"></span>
               <h2 class="dsh-title">任务管理</h2>
-              <span class="dsh-sub">会话脉络 · 便签行囊</span>
+              <span class="dsh-sub">会话脉络 · 思维行囊</span>
             </div>
             <div class="dsh-header-actions">
-              ${state.geom.rightCollapsed ? '<button type="button" class="dsh-btn soft" data-action="toggle-right-col">展开思维行囊</button>' : ''}
               <button type="button" class="dsh-btn" data-action="refresh">${state.loading ? '刷新中…' : '刷新'}</button>
               <div class="dsh-menu-wrap">
                 <button type="button" class="dsh-btn" aria-pressed="${state.settingsOpen ? 'true' : 'false'}" data-action="toggle-settings">外观</button>
                 ${state.settingsOpen ? `
                   <div class="dsh-pop-menu">
                     <div class="dsh-menu-label">外观</div>
+                    <button type="button" class="dsh-menu-opt${state.skinPref.preset === 'auto' ? ' on' : ''}" data-skin-preset="auto"><span>跟随宿主</span><span class="dsh-swatch" style="background:linear-gradient(135deg,#fafafb 50%,#17191d 50%)"></span></button>
                     <button type="button" class="dsh-menu-opt${state.skinPref.preset === 'her' ? ' on' : ''}" data-skin-preset="her"><span>素白</span><span class="dsh-swatch" style="background:#fafafb"></span></button>
                     <button type="button" class="dsh-menu-opt${state.skinPref.preset === 'sky' ? ' on' : ''}" data-skin-preset="sky"><span>蓝玻</span><span class="dsh-swatch" style="background:#1d61d1"></span></button>
                     <button type="button" class="dsh-menu-opt${state.skinPref.preset === 'night' ? ' on' : ''}" data-skin-preset="night"><span>暗夜</span><span class="dsh-swatch" style="background:#17191d"></span></button>
@@ -892,7 +1080,7 @@
                   <span class="dsh-pill-count">${activeNotesCount}</span>
                 </div>
                 <div class="dsh-action-group">
-                  <button type="button" class="dsh-btn xs soft" data-action="digest-notes">今日灵感整理</button>
+                  <button type="button" class="dsh-btn xs soft" data-action="digest-notes" ${state.digestSubmitting ? 'disabled' : ''}>${state.digestSubmitting ? '整理中…' : '今日灵感整理'}</button>
                   ${standalone ? '' : `
                     <button type="button" class="dsh-btn xs" aria-pressed="${state.pinWidget.pinned ? 'true' : 'false'}" data-action="toggle-pin-widget" title="钉为最前端浮动小卡片">
                       ${state.pinWidget.pinned ? '已钉住' : 'Pin'}
@@ -903,7 +1091,7 @@
               </div>
 
               <div class="dsh-composer">
-                <textarea placeholder="随手记一条灵感、常用话术或临时片段…（⌘+Enter 存入）" data-input="note-content"></textarea>
+                <textarea placeholder="随手记一条灵感、常用话术或临时片段…（⌘+Enter 存入）" data-input="note-content">${esc(state.noteDraftContent)}</textarea>
                 <div class="dsh-composer-foot">
                   <div class="dsh-tag-picker">
                     <input class="dsh-tag-input" type="text" value="${esc(state.noteDraftTag)}" placeholder="标签" data-input="note-tag" />
@@ -920,6 +1108,24 @@
                 </div>
               </div>
 
+              ${state.digestFallbackPrompt ? `
+                <div class="dsh-note-banner">
+                  <span>今日暂无新增灵感，整理全部 ${activeNotesCount} 条？</span>
+                  <div class="dsh-action-group" style="flex:none;">
+                    <button type="button" class="dsh-btn xs primary" data-action="digest-notes-all" ${state.digestSubmitting ? 'disabled' : ''}>整理全部</button>
+                    <button type="button" class="dsh-btn xs ghost" data-action="digest-prompt-close">取消</button>
+                  </div>
+                </div>
+              ` : (digestedActiveCount > 0 ? `
+                <div class="dsh-note-banner">
+                  <span>已整理 ${digestedActiveCount} 条灵感（原记录保留）</span>
+                  <div class="dsh-action-group" style="flex:none;">
+                    <button type="button" class="dsh-btn xs soft" data-action="digest-archive-batch" ${state.archivingDigested ? 'disabled' : ''}>${state.archivingDigested ? '归档中…' : '批量归档本次整理项'}</button>
+                    <button type="button" class="dsh-btn xs ghost" data-action="digest-batch-dismiss">✕</button>
+                  </div>
+                </div>
+              ` : '')}
+
               <div class="dsh-toolbar">
                 <div class="dsh-tabs">
                   <button type="button" class="dsh-tab${state.noteFilter === 'active' ? ' active' : ''}" data-note-filter="active">活跃</button>
@@ -930,58 +1136,7 @@
               </div>
 
               <div class="dsh-scroll" data-scroll-key="right">
-                ${notes.length === 0 ? `
-                  <div class="dsh-empty">行囊里还是空的。<br/>随手记一条，随时一键生成新会话。</div>
-                ` : notes.map((n, idx) => {
-                  const noteMenuOpen = state.openCardMenuId === `note:${n.id}`;
-                  const menuUp = notes.length > 1 && idx === notes.length - 1;
-                  return `
-                  <article class="dsh-card${noteMenuOpen ? ' menu-open' : ''}">
-                    <div class="dsh-note-meta">
-                      <div class="dsh-action-group">
-                        ${n.pinned ? '<span class="dsh-tag">置顶</span>' : ''}
-                        ${n.tag ? `<span class="dsh-tag" style="${getTagStyle(n.tag)}">${esc(n.tag)}</span>` : ''}
-                      </div>
-                      <span class="dsh-time">${esc(relTime(n.updated_at || n.created_at))}</span>
-                    </div>
-                    ${state.editingNoteId === n.id ? `
-                      <div class="dsh-note-edit">
-                        <textarea data-input="edit-note-content">${esc(state.editNoteDraft)}</textarea>
-                        <div class="dsh-composer-foot">
-                          <input class="dsh-tag-input" type="text" value="${esc(state.editNoteTag)}" placeholder="标签" data-input="edit-note-tag" />
-                          <div class="dsh-action-group">
-                            <button type="button" class="dsh-btn xs ghost" data-action="note-edit-cancel">取消</button>
-                            <button type="button" class="dsh-btn xs primary" data-action="note-edit-save" data-id="${esc(n.id)}">保存</button>
-                          </div>
-                        </div>
-                      </div>
-                    ` : `
-                      <div class="dsh-note-body">${esc(n.content)}</div>
-                      <div class="dsh-card-actions">
-                        <div class="dsh-action-group">
-                          <button type="button" class="dsh-btn xs primary" data-action="note-start" data-id="${esc(n.id)}">一键新会话</button>
-                          ${n.linked_conversation_id ? `<button type="button" class="dsh-btn xs soft" data-action="open-conv" data-id="${esc(n.linked_conversation_id)}">去会话</button>` : ''}
-                        </div>
-                        <div class="dsh-action-group">
-                          <button type="button" class="dsh-btn xs ghost" data-action="note-edit-open" data-id="${esc(n.id)}">编辑</button>
-                          <div class="dsh-menu-wrap">
-                            <button type="button" class="dsh-btn xs ghost" data-action="note-menu-toggle" data-id="${esc(n.id)}" title="更多便签操作">⋯</button>
-                            ${noteMenuOpen ? `
-                              <div class="dsh-card-menu compact${menuUp ? ' up' : ''}">
-                                <button type="button" class="dsh-menu-opt" data-action="note-copy" data-id="${esc(n.id)}"><span>复制</span></button>
-                                <button type="button" class="dsh-menu-opt" data-action="note-pin" data-id="${esc(n.id)}"><span>${n.pinned ? '取消置顶' : '置顶'}</span></button>
-                                <button type="button" class="dsh-menu-opt" data-action="note-archive" data-id="${esc(n.id)}"><span>${n.status === 'archived' ? '恢复' : '归档'}</span></button>
-                                <div class="dsh-card-menu-sep"></div>
-                                <button type="button" class="dsh-menu-opt danger" data-action="note-delete" data-id="${esc(n.id)}"><span>删除</span></button>
-                              </div>
-                            ` : ''}
-                          </div>
-                        </div>
-                      </div>
-                    `}
-                  </article>
-                `;
-                }).join('')}
+                ${renderNoteCardsHtml()}
               </div>
             </section>
           </div>
@@ -1055,7 +1210,7 @@
           const onMove = (ev) => {
             let nw = rect.width;
             let nh = rect.height;
-            if (dir.includes('e')) nw = clamp(rect.width + (ev.clientX - startX), 680, window.innerWidth - rect.left - 12);
+            if (dir.includes('e')) nw = clamp(rect.width + (ev.clientX - startX), Math.min(720, Math.max(360, window.innerWidth - rect.left - 12)), window.innerWidth - rect.left - 12);
             if (dir.includes('s')) nh = clamp(rect.height + (ev.clientY - startY), 460, window.innerHeight - rect.top - 12);
             shell.style.width = `${Math.round(nw)}px`;
             shell.style.height = `${Math.round(nh)}px`;
@@ -1083,7 +1238,7 @@
           e.preventDefault();
           const startX = e.clientX;
           const startW = rightCol.getBoundingClientRect().width;
-          const maxW = Math.max(340, Math.min(560, shell.getBoundingClientRect().width - 340));
+          const maxW = Math.max(340, Math.min(560, shell.getBoundingClientRect().width - 320));
           shell.classList.add('splitting');
           const onMove = (ev) => {
             const nw = clamp(Math.round(startW - (ev.clientX - startX)), 340, maxW);
@@ -1130,6 +1285,98 @@
       }
     }
 
+    function calcMenuUp(triggerBtn, estimatedHeight) {
+      if (!triggerBtn) return false;
+      const scrollEl = triggerBtn.closest('.dsh-scroll');
+      if (!scrollEl) return false;
+      const btnRect = triggerBtn.getBoundingClientRect();
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const spaceBelow = scrollRect.bottom - btnRect.bottom;
+      const spaceAbove = btnRect.top - scrollRect.top;
+      return spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    }
+
+    function bindSessionCardLongPress() {
+      // 长按任意会话卡片（420ms）自动激活多选模式
+      root.querySelectorAll('[data-session-card]').forEach((card) => {
+        if (state.selectMode) return;
+        let timer = null;
+        let sx = 0;
+        let sy = 0;
+        const cancel = () => {
+          if (timer) { clearTimeout(timer); timer = null; }
+          card.classList.remove('pressing');
+        };
+        card.onpointerdown = (e) => {
+          if (e.button !== 0 || e.target.closest('button')) return;
+          sx = e.clientX;
+          sy = e.clientY;
+          card.classList.add('pressing');
+          timer = setTimeout(() => {
+            timer = null;
+            card.classList.remove('pressing');
+            state.suppressClickUntil = Date.now() + 320;
+            const cid = card.dataset.sessionCard;
+            state.selectMode = true;
+            if (cid && !state.selectedIds.includes(cid)) {
+              state.selectedIds = state.selectedIds.concat([cid]);
+            }
+            render();
+            showToast('已进入多选模式，继续点选或点「汇总 Handoff」');
+          }, 420);
+        };
+        card.onpointermove = (e) => {
+          if (timer && (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8)) cancel();
+        };
+        card.onpointerup = cancel;
+        card.onpointerleave = cancel;
+        card.onpointercancel = cancel;
+      });
+    }
+
+    function patchSessionList() {
+      const listEl = root.querySelector('[data-scroll-key="left"]');
+      if (!listEl) return;
+      const prevScroll = listEl.scrollTop;
+      listEl.innerHTML = renderSessionCardsHtml();
+      listEl.scrollTop = prevScroll;
+      bindSessionCardLongPress();
+    }
+
+    function patchNoteList() {
+      const listEl = root.querySelector('[data-scroll-key="right"]');
+      if (!listEl) return;
+      const prevScroll = listEl.scrollTop;
+      listEl.innerHTML = renderNoteCardsHtml();
+      listEl.scrollTop = prevScroll;
+    }
+
+    async function runDigestNotes(targetNotes, scopeLabel) {
+      if (state.digestSubmitting) return;
+      if (!targetNotes.length) { showToast('当前没有待整理的灵感碎片'); return; }
+      state.digestSubmitting = true;
+      state.digestFallbackPrompt = false;
+      render();
+      const listText = targetNotes.map((n, i) => `${i + 1}. ${n.tag ? `[${n.tag}] ` : ''}${n.content}`).join('\n');
+      const prompt = `以下是${scopeLabel}「思维行囊」里记录的 ${targetNotes.length} 条灵感碎片，提交给你（Harness 主人格）做归纳梳理。\n\n请按「值得沉淀的规则或方法论」「可推进的项目想法」「备忘参考」三类帮我归纳清楚，并给出后续落位建议。注意：这些灵感碎片仍保留在思维行囊中，不要擅自归档或删除。\n\n${listText}`;
+      showToast('正在整理灵感并提交给你的 Harness 主人格…');
+      try {
+        const res = await rpc('start_conversation', { title: '今日灵感整理', prompt });
+        if (!res || !res.ok || !res.conversation_id) {
+          showToast(res?.error || '提交失败，请稍后再试');
+          return;
+        }
+        state.lastDigestedIds = targetNotes.map((n) => n.id);
+        showToast('灵感已整理并提交给你的 Harness 主人格，原灵感仍保留在行囊中');
+        if (typeof onNavigate === 'function') {
+          setTimeout(() => onNavigate(res.conversation_id), 900);
+        }
+      } finally {
+        state.digestSubmitting = false;
+        render();
+      }
+    }
+
     function bindEvents() {
       bindDragAndResize();
 
@@ -1141,9 +1388,12 @@
         }
         const target = e.target.closest('[data-action], [data-skin-preset], [data-skin-mode], [data-left-view], [data-insight-period], [data-session-filter], [data-note-filter]');
         if (!target) {
-          if ((state.settingsOpen || state.openCardMenuId || state.tagDropOpen) && !e.target.closest('.dsh-menu-wrap, .dsh-tag-picker')) {
+          if ((state.settingsOpen || state.openCardMenuId || state.tagDropOpen || state.confirmingDeleteNoteId || state.confirmingAction) && !e.target.closest('.dsh-menu-wrap, .dsh-tag-picker')) {
             state.settingsOpen = false;
             state.openCardMenuId = '';
+            state.openCardMenuUp = false;
+            state.confirmingDeleteNoteId = '';
+            state.confirmingAction = '';
             state.tagDropOpen = false;
             render();
           }
@@ -1202,7 +1452,18 @@
           render();
           return;
         }
+        if (action === 'confirm-cancel') {
+          state.confirmingAction = '';
+          render();
+          return;
+        }
         if (action === 'carry-toggle-all') {
+          state.confirmingAction = 'carry-toggle-all';
+          render();
+          return;
+        }
+        if (action === 'carry-toggle-all-confirm') {
+          state.confirmingAction = '';
           const hasOpen = state.carryovers.some((c) => !c.done);
           await Promise.all(
             state.carryovers
@@ -1210,18 +1471,29 @@
               .map((c) => rpc('carryover_update', { id: c.id, done: hasOpen }))
           );
           showToast(hasOpen ? '已全部勾选完成' : '已全部取消勾选');
-          await refreshAll();
+          await refreshCarryovers();
           return;
         }
         if (action === 'consolidate-routines') {
           const routines = state.sessions.filter((s) => s.is_routine && !s.archived);
           if (!routines.length) return;
+          state.confirmingAction = 'consolidate-routines';
+          render();
+          return;
+        }
+        if (action === 'consolidate-routines-confirm') {
+          state.confirmingAction = '';
+          const routines = state.sessions.filter((s) => s.is_routine && !s.archived);
+          if (!routines.length) { render(); return; }
           showToast(`正在收束并归档 ${routines.length} 个早晚盘会话…`);
           const res = await rpc('consolidate_routines', { conversation_ids: routines.map((s) => s.id) });
           if (res?.ok) {
             showToast(`已收束并归档 ${res.archived_count || 0} 个早晚盘会话`);
-            await refreshAll();
-          } else showToast(res?.error || '收束归档失败');
+            await Promise.all([refreshSessions(), refreshCarryovers()]);
+          } else {
+            showToast(res?.error || '收束归档失败');
+            render();
+          }
           return;
         }
         if (action === 'push-idea') {
@@ -1268,7 +1540,7 @@
           if (res?.ok) {
             state.editingNoteId = '';
             showToast('已更新便签');
-            await refreshAll();
+            await refreshNotes();
           } else showToast(res?.error || '保存失败');
           return;
         }
@@ -1311,27 +1583,42 @@
           if (res?.ok) {
             state.renamingInDetail = false;
             showToast('已更新会话标题');
-            await refreshAll();
+            await refreshSessions();
             if (state.selectedSessionId === id) await openSessionDetail(id);
           } else showToast(res?.error || '改名失败');
           return;
         }
         if (action === 'card-menu-toggle') {
           e.stopPropagation();
-          state.openCardMenuId = state.openCardMenuId === id ? '' : id;
+          state.confirmingDeleteNoteId = '';
+          if (state.openCardMenuId === id) {
+            state.openCardMenuId = '';
+            state.openCardMenuUp = false;
+          } else {
+            state.openCardMenuId = id;
+            state.openCardMenuUp = calcMenuUp(target, 256);
+          }
           render();
           return;
         }
         if (action === 'note-menu-toggle') {
           e.stopPropagation();
           const key = `note:${id}`;
-          state.openCardMenuId = state.openCardMenuId === key ? '' : key;
+          state.confirmingDeleteNoteId = '';
+          if (state.openCardMenuId === key) {
+            state.openCardMenuId = '';
+            state.openCardMenuUp = false;
+          } else {
+            state.openCardMenuId = key;
+            state.openCardMenuUp = calcMenuUp(target, 168);
+          }
           render();
           return;
         }
         if (action === 'card-start-select') {
           e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           state.selectMode = true;
           if (id && !state.selectedIds.includes(id)) state.selectedIds = state.selectedIds.concat([id]);
           render();
@@ -1340,31 +1627,47 @@
         if (action === 'card-to-note') {
           e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           const s = state.sessions.find((x) => x.id === id);
           if (!s) return;
           const content = `【任务备忘】${s.title}\n最新走向：${s.current_direction || s.origin_topic || s.summary || '—'}`;
-          const res = await rpc('note_add', { content, tag: s.project_label || '任务', pinned: false, source: 'card-menu' });
+          const res = await rpc('note_add', {
+            content,
+            tag: s.project_label || '任务',
+            pinned: false,
+            source: 'card-menu',
+            linked_conversation_id: s.id,
+          });
           if (res?.ok) {
-            showToast('已将任务摘要存进思维行囊');
-            await refreshAll();
+            showToast('已将任务摘要存进思维行囊（已双向关联）');
+            await refreshNotes();
           }
           return;
         }
         if (action === 'card-summarize') {
           e.stopPropagation();
+          if (state.summarizingId) return;
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           const s = state.sessions.find((x) => x.id === id);
           if (!s) return;
+          state.summarizingId = id;
+          render();
           showToast('正在提取任务脉络并生成总结会话…');
-          const res = await rpc('sessions_handoff_create', {
-            conversation_ids: [id],
-            focus_note: '请帮我把这一个任务的完整过程做一次清晰总结：1）最终达成了什么结论/产出；2）踩了哪些坑；3）还留有哪些未完成的后续事项。',
-            title: `总结：${String(s.title || '').slice(0, 14)}`,
-          });
-          if (res?.ok && res.conversation_id) {
-            showToast('已生成总结会话，正在跳转');
-            if (typeof onNavigate === 'function') onNavigate(res.conversation_id);
-          } else showToast(res?.error || '生成总结失败');
+          try {
+            const res = await rpc('sessions_handoff_create', {
+              conversation_ids: [id],
+              focus_note: '请帮我把这一个任务的完整过程做一次清晰总结：1）最终达成了什么结论/产出；2）踩了哪些坑；3）还留有哪些未完成的后续事项。',
+              title: `总结：${String(s.title || '').slice(0, 14)}`,
+            });
+            if (res?.ok && res.conversation_id) {
+              showToast('已生成总结会话，正在跳转');
+              if (typeof onNavigate === 'function') onNavigate(res.conversation_id);
+            } else showToast(res?.error || '生成总结失败');
+          } finally {
+            state.summarizingId = '';
+            render();
+          }
           return;
         }
         if (action === 'toggle-select-mode') {
@@ -1466,18 +1769,20 @@
         if (action === 'session-pin') {
           e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           const s = state.sessions.find((x) => x.id === id);
           if (!s) return;
           const res = await rpc('session_pin', { conversation_id: id, pinned: !s.pinned });
           if (res?.ok) {
-            showToast(s.pinned ? '已取消置顶' : '已置顶该会话');
-            await refreshAll();
+            showToast(s.pinned ? '已取消置顶' : (state.hidePinned ? '已置顶，点右上角可查看已置顶会话' : '已置顶该会话'));
+            await refreshSessions();
           } else showToast(res?.error || '置顶操作失败');
           return;
         }
         if (action === 'session-archive') {
           e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           const res = await rpc('session_archive', { conversation_id: id, archived: true });
           if (res?.ok) {
             if (state.selectedSessionId === id) {
@@ -1485,13 +1790,14 @@
               state.selectedDetail = null;
             }
             showToast('已归档该会话');
-            await refreshAll();
+            await refreshSessions();
           } else showToast(res?.error || '归档失败');
           return;
         }
         if (action === 'session-auto-rename') {
           e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
           if (!id || state.autoRenamingId) return;
           state.autoRenamingId = id;
           render();
@@ -1500,7 +1806,7 @@
           state.autoRenamingId = '';
           if (res?.ok && res.title) {
             showToast(`已重命名为：${res.title}`);
-            await refreshAll();
+            await refreshSessions();
           } else {
             showToast(res?.error || '自动命名失败');
             render();
@@ -1518,7 +1824,7 @@
         }
         if (action === 'carry-toggle') {
           const item = state.carryovers.find((c) => c.id === id);
-          if (item) { await rpc('carryover_update', { id, done: !item.done }); await refreshAll(); }
+          if (item) { await rpc('carryover_update', { id, done: !item.done }); await refreshCarryovers(); }
           return;
         }
         if (action === 'inbox-todo-toggle') {
@@ -1527,7 +1833,7 @@
             const res = await rpc('inbox_todo_done', { uid: id, done: !item.done });
             if (res?.ok) {
               showToast(item.done ? '已恢复收件箱待办' : '已同步标记收件箱待办完成');
-              await refreshAll();
+              await refreshCarryovers();
             } else showToast(res?.error || '同步收件箱失败');
           }
           return;
@@ -1536,7 +1842,7 @@
           const item = (state.todayBrief?.inbox_todos || []).find((t) => t.uid === id);
           if (item) {
             const prompt = `处理来自收件箱的待办：${item.title}\n来源：${item.context}\n请先核对相关背景并给出推进方案。`;
-            await launchNewSession({ title: item.title.slice(0, 18), prompt });
+            await launchNewSession({ title: item.title.slice(0, 18), prompt, lockKey: `inbox:${item.uid}` });
           }
           return;
         }
@@ -1545,7 +1851,7 @@
           const item = (state.todayBrief?.handoffs || [])[idx];
           if (item) {
             const prompt = `接续推进今天的交接事项（Handoff）：${item.title}\n来源文件：${item.source}\n请先读一下对应交接背景再开始处理。`;
-            await launchNewSession({ title: item.title.slice(0, 18), prompt });
+            await launchNewSession({ title: item.title.slice(0, 18), prompt, lockKey: `handoff:${idx}` });
           }
           return;
         }
@@ -1596,6 +1902,7 @@
         if (action === 'tag-pick') {
           e.stopPropagation();
           state.noteDraftTag = target.dataset.tag || '';
+          saveDrafts();
           state.tagDropOpen = false;
           render();
           return;
@@ -1604,7 +1911,7 @@
           const isPin = action.startsWith('pin-');
           const ta = root.querySelector(isPin ? '[data-input="pin-note-content"]' : '[data-input="note-content"]');
           const tagInp = isPin ? null : root.querySelector('[data-input="note-tag"]');
-          const content = (ta?.value || '').trim();
+          const content = (ta?.value ?? (isPin ? state.pinDraftContent : state.noteDraftContent) ?? '').trim();
           const tag = (tagInp ? tagInp.value : state.noteDraftTag || '').trim();
           if (!content) { showToast('先写点内容再存入'); return; }
           if (tag && typeof state.tagColors[tag] !== 'number') {
@@ -1614,10 +1921,16 @@
           const res = await rpc('note_add', { content, tag, pinned: false, source: isPin ? 'pin-widget' : 'ui' });
           if (res?.ok && res.note) {
             if (ta) ta.value = '';
-            state.noteDraftTag = '';
+            if (isPin) {
+              state.pinDraftContent = '';
+            } else {
+              state.noteDraftContent = '';
+              state.noteDraftTag = '';
+            }
+            saveDrafts();
             state.tagDropOpen = false;
             showToast('已存入思维行囊');
-            await refreshAll();
+            await refreshNotes();
           }
           return;
         }
@@ -1626,11 +1939,13 @@
           if (!n) return;
           const title = (n.tag ? `${n.tag}：` : '') + n.content.replace(/\s+/g, ' ').slice(0, 14);
           const prompt = `从思维行囊带入以下便签内容，请围绕它帮我展开处理：\n\n${n.content}`;
-          await launchNewSession({ title, prompt, noteId: n.id });
+          await launchNewSession({ title, prompt, noteId: n.id, lockKey: `note:${n.id}` });
           return;
         }
         if (action === 'note-copy') {
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
+          state.confirmingDeleteNoteId = '';
           const n = state.notes.find((x) => x.id === id);
           if (n && navigator.clipboard) navigator.clipboard.writeText(n.content).then(() => showToast('已复制便签内容')).catch(() => {});
           render();
@@ -1638,104 +1953,130 @@
         }
         if (action === 'note-pin') {
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
+          state.confirmingDeleteNoteId = '';
           const n = state.notes.find((x) => x.id === id);
-          if (n) { await rpc('note_update', { id, pinned: !n.pinned }); await refreshAll(); }
+          if (n) { await rpc('note_update', { id, pinned: !n.pinned }); await refreshNotes(); }
           return;
         }
         if (action === 'note-archive') {
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
+          state.confirmingDeleteNoteId = '';
           const n = state.notes.find((x) => x.id === id);
-          if (n) { await rpc('note_update', { id, status: n.status === 'archived' ? 'active' : 'archived' }); await refreshAll(); }
+          if (n) { await rpc('note_update', { id, status: n.status === 'archived' ? 'active' : 'archived' }); await refreshNotes(); }
           return;
         }
-        if (action === 'note-delete') {
+        if (action === 'note-delete-ask') {
+          e.stopPropagation();
+          state.confirmingDeleteNoteId = id;
+          render();
+          return;
+        }
+        if (action === 'note-delete-cancel') {
+          e.stopPropagation();
+          state.confirmingDeleteNoteId = '';
+          render();
+          return;
+        }
+        if (action === 'note-delete-confirm') {
+          e.stopPropagation();
           state.openCardMenuId = '';
+          state.openCardMenuUp = false;
+          state.confirmingDeleteNoteId = '';
           await rpc('note_delete', { id });
           showToast('已删除便签');
-          await refreshAll();
+          await refreshNotes();
           return;
         }
         if (action === 'digest-notes') {
-          const active = state.notes.filter((n) => n.status === 'active');
-          if (!active.length) { showToast('当前没有待整理的灵感碎片'); return; }
-          const listText = active.map((n, i) => `${i + 1}. ${n.tag ? `[${n.tag}] ` : ''}${n.content}`).join('\n');
-          const prompt = `以下是今天「思维行囊」里记录的 ${active.length} 条灵感碎片，已按今日时间尺度提交给你（Harness 主人格）做归纳梳理。\n\n请按「值得沉淀的规则或方法论」「可推进的项目想法」「备忘参考」三类帮我归纳清楚，并给出后续落位建议。注意：这些灵感碎片仍保留在思维行囊中，不要擅自归档或删除。\n\n${listText}`;
-          showToast('正在整理今日灵感并提交给你的 Harness 主人格…');
-          const res = await rpc('start_conversation', { title: '今日灵感整理', prompt });
-          if (!res || !res.ok || !res.conversation_id) {
-            showToast(res?.error || '提交失败，请稍后再试');
+          if (state.digestSubmitting) return;
+          const allActive = state.notes.filter((n) => n.status === 'active');
+          if (!allActive.length) { showToast('当前没有待整理的灵感碎片'); return; }
+          const todayActive = allActive.filter((n) => isTodayIso(n.updated_at || n.created_at));
+          if (!todayActive.length) {
+            state.digestFallbackPrompt = true;
+            render();
+            showToast('逻辑今日暂无新增灵感，可选择整理全部活跃便签');
             return;
           }
-          showToast('今日灵感已整理并提交给你的 Harness 主人格，原灵感仍保留在行囊中');
-          if (typeof onNavigate === 'function') {
-            setTimeout(() => onNavigate(res.conversation_id), 900);
+          await runDigestNotes(todayActive, '今天');
+          return;
+        }
+        if (action === 'digest-notes-all') {
+          const allActive = state.notes.filter((n) => n.status === 'active');
+          await runDigestNotes(allActive, '当前全部活跃');
+          return;
+        }
+        if (action === 'digest-prompt-close') {
+          state.digestFallbackPrompt = false;
+          render();
+          return;
+        }
+        if (action === 'digest-batch-dismiss') {
+          state.lastDigestedIds = [];
+          render();
+          return;
+        }
+        if (action === 'digest-archive-batch') {
+          if (state.archivingDigested) return;
+          const toArchive = state.lastDigestedIds.filter((nid) => state.notes.some((n) => n.id === nid && n.status === 'active'));
+          if (!toArchive.length) { state.lastDigestedIds = []; render(); return; }
+          state.archivingDigested = true;
+          render();
+          try {
+            await Promise.all(toArchive.map((nid) => rpc('note_update', { id: nid, status: 'archived' })));
+            state.lastDigestedIds = [];
+            showToast(`已归档本次整理的 ${toArchive.length} 条便签`);
+            await refreshNotes();
+          } finally {
+            state.archivingDigested = false;
+            render();
           }
           return;
         }
       };
 
-      // 长按任意会话卡片（420ms）自动激活多选模式
-      root.querySelectorAll('[data-session-card]').forEach((card) => {
-        if (state.selectMode) return;
-        let timer = null;
-        let sx = 0;
-        let sy = 0;
-        const cancel = () => {
-          if (timer) { clearTimeout(timer); timer = null; }
-          card.classList.remove('pressing');
-        };
-        card.onpointerdown = (e) => {
-          if (e.button !== 0 || e.target.closest('button')) return;
-          sx = e.clientX;
-          sy = e.clientY;
-          card.classList.add('pressing');
-          timer = setTimeout(() => {
-            timer = null;
-            card.classList.remove('pressing');
-            state.suppressClickUntil = Date.now() + 320;
-            const cid = card.dataset.sessionCard;
-            state.selectMode = true;
-            if (cid && !state.selectedIds.includes(cid)) {
-              state.selectedIds = state.selectedIds.concat([cid]);
-            }
-            render();
-            showToast('已进入多选模式，继续点选或点「汇总 Handoff」');
-          }, 420);
-        };
-        card.onpointermove = (e) => {
-          if (timer && (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8)) cancel();
-        };
-        card.onpointerup = cancel;
-        card.onpointerleave = cancel;
-        card.onpointercancel = cancel;
-      });
+      bindSessionCardLongPress();
 
       const sSearch = root.querySelector('[data-input="session-search"]');
       if (sSearch) {
-        sSearch.oninput = (e) => {
+        let composing = false;
+        sSearch.addEventListener('compositionstart', () => { composing = true; });
+        sSearch.addEventListener('compositionend', (e) => {
+          composing = false;
           state.sessionQuery = e.target.value;
-          render();
-          const el = root.querySelector('[data-input="session-search"]');
-          if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+          patchSessionList();
+        });
+        sSearch.oninput = (e) => {
+          if (composing || e.isComposing) return;
+          state.sessionQuery = e.target.value;
+          patchSessionList();
         };
       }
       const nSearch = root.querySelector('[data-input="note-search"]');
       if (nSearch) {
-        nSearch.oninput = (e) => {
+        let composing = false;
+        nSearch.addEventListener('compositionstart', () => { composing = true; });
+        nSearch.addEventListener('compositionend', (e) => {
+          composing = false;
           state.noteQuery = e.target.value;
-          render();
-          const el = root.querySelector('[data-input="note-search"]');
-          if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+          patchNoteList();
+        });
+        nSearch.oninput = (e) => {
+          if (composing || e.isComposing) return;
+          state.noteQuery = e.target.value;
+          patchNoteList();
         };
       }
       const carryNew = root.querySelector('[data-input="carry-new"]');
       if (carryNew) {
         carryNew.onkeydown = async (e) => {
-          if (e.key === 'Enter' && e.target.value.trim()) {
+          if (e.key === 'Enter' && !e.isComposing && e.target.value.trim()) {
             const title = e.target.value.trim();
             e.target.value = '';
             await rpc('carryover_add', { title });
-            await refreshAll();
+            await refreshCarryovers();
           }
         };
       }
@@ -1758,10 +2099,17 @@
             if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
           }
         };
-        noteTagInp.oninput = (e) => { state.noteDraftTag = e.target.value; };
+        noteTagInp.oninput = (e) => {
+          state.noteDraftTag = e.target.value;
+          saveDrafts();
+        };
       }
       const noteTa = root.querySelector('[data-input="note-content"]');
       if (noteTa) {
+        noteTa.oninput = (e) => {
+          state.noteDraftContent = e.target.value;
+          saveDrafts();
+        };
         noteTa.onkeydown = (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
@@ -1772,6 +2120,10 @@
       }
       const pinTa = root.querySelector('[data-input="pin-note-content"]');
       if (pinTa) {
+        pinTa.oninput = (e) => {
+          state.pinDraftContent = e.target.value;
+          saveDrafts();
+        };
         pinTa.onkeydown = (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
@@ -1782,16 +2134,18 @@
       }
       const editTa = root.querySelector('[data-input="edit-note-content"]');
       if (editTa) {
+        editTa.oninput = (e) => { state.editNoteDraft = e.target.value; };
         editTa.onkeydown = (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             const btn = root.querySelector('[data-action="note-edit-save"]');
             if (btn) btn.click();
-          } else if (e.key === 'Escape') {
-            state.editingNoteId = '';
-            render();
           }
         };
+      }
+      const editTagInp = root.querySelector('[data-input="edit-note-tag"]');
+      if (editTagInp) {
+        editTagInp.oninput = (e) => { state.editNoteTag = e.target.value; };
       }
       const hfTa = root.querySelector('[data-input="handoff-focus"]');
       if (hfTa) {
@@ -1808,16 +2162,73 @@
       if (hfTi) hfTi.oninput = (e) => { state.handoffTitle = e.target.value; };
       const renInp = root.querySelector('[data-input="rename-draft"]');
       if (renInp) {
+        renInp.oninput = (e) => { state.renameDraft = e.target.value; };
         renInp.onkeydown = (e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !e.isComposing) {
             const btn = root.querySelector('[data-action="rename-save"]');
             if (btn) btn.click();
-          } else if (e.key === 'Escape') {
-            state.renamingInDetail = false;
-            render();
           }
         };
       }
+    }
+
+    function handleEscape() {
+      if (!state.open && !standalone) return false;
+      // 层级 1：下拉菜单、标签面板、删除或批量操作确认态
+      if (state.settingsOpen || state.openCardMenuId || state.tagDropOpen || state.confirmingDeleteNoteId || state.confirmingAction || state.digestFallbackPrompt) {
+        state.settingsOpen = false;
+        state.openCardMenuId = '';
+        state.openCardMenuUp = false;
+        state.tagDropOpen = false;
+        state.confirmingDeleteNoteId = '';
+        state.confirmingAction = '';
+        state.digestFallbackPrompt = false;
+        render();
+        return true;
+      }
+      // 层级 2：行内编辑便签 / 详情页会话改名
+      if (state.editingNoteId) {
+        state.editingNoteId = '';
+        render();
+        return true;
+      }
+      if (state.renamingInDetail) {
+        state.renamingInDetail = false;
+        render();
+        return true;
+      }
+      // 层级 3：Handoff 汇总页 / 会话详情页 / 多选模式
+      if (state.handoffModalOpen) {
+        state.handoffModalOpen = false;
+        render();
+        return true;
+      }
+      if (state.selectedSessionId) {
+        state.selectedSessionId = '';
+        state.selectedDetail = null;
+        render();
+        return true;
+      }
+      if (state.selectMode) {
+        state.selectMode = false;
+        state.selectedIds = [];
+        render();
+        return true;
+      }
+      // 层级 4：关闭主浮窗
+      if (!standalone && state.open) {
+        close();
+        return true;
+      }
+      return false;
+    }
+
+    if (standalone) {
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && handleEscape()) {
+          e.preventDefault();
+        }
+      });
     }
 
     function open() {
@@ -1835,7 +2246,11 @@
     }
 
     function toggle() { if (state.open) close(); else open(); }
-    function setSkin(skin) { state.skin = Object.assign({}, state.skin, skin || {}); applySkin(); }
+    function setSkin(skin) {
+      state.skin = Object.assign({}, state.skin, skin || {});
+      applySkin();
+      if (state.skinPref?.preset === 'auto') render();
+    }
     function containsTarget(target) {
       const shell = root.querySelector('[data-shell]');
       return Boolean(shell && shell.contains(target));
@@ -1844,7 +2259,21 @@
     render();
     if (standalone || state.pinWidget.pinned) refreshAll();
 
-    return { open, close, toggle, isOpen: () => state.open, setSkin, refresh: refreshAll, containsTarget };
+    return {
+      open,
+      close,
+      toggle,
+      isOpen: () => state.open,
+      isPinned: () => Boolean(state.pinWidget.pinned),
+      setSkin,
+      refresh: refreshAll,
+      refreshNotes,
+      refreshCarryovers,
+      refreshSessions,
+      onExternalEvent,
+      handleEscape,
+      containsTarget,
+    };
   }
 
   global.createSessionHubUI = createSessionHubUI;
